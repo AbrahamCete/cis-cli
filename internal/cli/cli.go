@@ -118,16 +118,48 @@ func commands() map[string]command {
 	}
 }
 
+// invocation is a parsed command line. It is parsed once, so that the output mode and the
+// command always agree on which arguments are flags and which are values.
+type invocation struct {
+	name  string
+	cmd   command
+	known bool
+	flags *flags
+	// flagErr is the first flag error. flags is usable even when it is set.
+	flagErr error
+}
+
+func parse(args []string) invocation {
+	if len(args) == 0 {
+		return invocation{flags: &flags{}}
+	}
+	inv := invocation{name: args[0]}
+	if inv.name == "--version" {
+		inv.name = "version"
+	}
+	inv.cmd, inv.known = commands()[inv.name]
+	rest := args[1:]
+	if !inv.known && strings.HasPrefix(inv.name, "-") {
+		rest = args // a flag where the command should be, as in "cis --human"
+	}
+	inv.flags, inv.flagErr = parseFlags(rest, inv.cmd.flags)
+	return inv
+}
+
+// EffectiveHumanFlag reports whether --human applies to a command line, even an invalid one, so
+// that errors found before Run (such as CIS_BASE_URL validation) use the right format.
+func EffectiveHumanFlag(args []string) bool { return parse(args).flags.human }
+
 // Run executes one command and returns a stable exit code (0/1/2/3).
 func (a *App) Run(ctx context.Context, args []string) int {
-	human := EffectiveHumanFlag(args)
-	if err := a.run(ctx, args, human); err != nil {
-		return WriteError(ctx, a.Stderr, human, err)
+	inv := parse(args)
+	if err := a.run(ctx, args, inv); err != nil {
+		return WriteError(ctx, a.Stderr, inv.flags.human, err)
 	}
 	return ExitOK
 }
 
-func (a *App) run(ctx context.Context, args []string, human bool) error {
+func (a *App) run(ctx context.Context, args []string, inv invocation) error {
 	for _, arg := range args {
 		if safe.HasControlChars(arg) {
 			return usageError("arguments must not contain control or formatting characters")
@@ -136,20 +168,16 @@ func (a *App) run(ctx context.Context, args []string, human bool) error {
 	if len(args) == 0 {
 		return a.print(ctx, rootUsage)
 	}
-	name, rest := args[0], args[1:]
+	name, cmd, f := inv.name, inv.cmd, inv.flags
 	switch name {
 	case "help", "-h", "--help":
-		return a.help(ctx, rest)
-	case "--version":
-		name = "version"
+		return a.help(ctx, args[1:])
 	}
-	cmd, ok := commands()[name]
-	if !ok {
+	if !inv.known {
 		return usageError("unknown command %q; run 'cis help' for usage", safe.Label(name))
 	}
-	f, err := parseFlags(rest, cmd.flags)
-	if err != nil {
-		return err
+	if inv.flagErr != nil {
+		return inv.flagErr
 	}
 	if f.help {
 		return a.print(ctx, cmd.usage)
@@ -164,7 +192,7 @@ func (a *App) run(ctx context.Context, args []string, human bool) error {
 	if err != nil {
 		return err
 	}
-	if !human {
+	if !f.human {
 		return outputError(writeJSON(ctx, a.Stdout, payload))
 	}
 	var p printer
@@ -199,19 +227,28 @@ type flags struct {
 	values map[string]string
 	args   []string
 	help   bool
+	human  bool
 }
 
 // parseFlags accepts --name value and --name=value, and rejects unknown, repeated, and blank
-// flags. Boolean values are validated here and read through EffectiveHumanFlag.
+// flags. A separate value must not start with "--": that is a forgotten value, not a value. After
+// an error it keeps scanning, so that a later --human still selects how the error is printed; it
+// returns the first error along with the flags.
 func parseFlags(args []string, specs map[string]bool) (*flags, error) {
 	f := &flags{values: map[string]string{}}
 	seen := map[string]bool{}
+	var firstErr error
+	fail := func(format string, a ...any) {
+		if firstErr == nil {
+			firstErr = usageError(format, a...)
+		}
+	}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
 		case arg == "--":
 			f.args = append(f.args, args[i+1:]...)
-			return f, nil
+			return f, firstErr
 		case arg == "-h" || arg == "--help":
 			f.help = true
 			continue
@@ -220,32 +257,43 @@ func parseFlags(args []string, specs map[string]bool) (*flags, error) {
 			continue
 		}
 		name, val, hasValue := strings.Cut(strings.TrimPrefix(arg, "--"), "=")
+		on, boolErr := strconv.ParseBool(val)
+		if !hasValue {
+			on, boolErr = true, nil
+		}
+		// Read even where --human is not accepted, because it still formats the error.
+		if name == "human" && boolErr == nil {
+			f.human = on
+		}
 		isBool, ok := specs[name]
 		if !ok || !strings.HasPrefix(arg, "--") {
-			return nil, usageError("unknown flag %q", safe.Label(arg))
+			fail("unknown flag %q", safe.Label(arg))
+			continue
 		}
 		if seen[name] {
-			return nil, usageError("flag --%s must not be repeated", name)
+			fail("flag --%s must not be repeated", name)
 		}
 		seen[name] = true
 		if isBool {
-			if _, err := strconv.ParseBool(val); hasValue && err != nil {
-				return nil, usageError("flag --%s expects true or false", name)
+			if boolErr != nil {
+				fail("flag --%s expects true or false", name)
 			}
 			continue
 		}
 		if !hasValue {
-			if i++; i >= len(args) {
-				return nil, usageError("flag --%s requires a value", name)
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "--") {
+				fail("flag --%s requires a value; for one that starts with --, write --%s=<value>", name, name)
+				continue
 			}
+			i++
 			val = args[i]
 		}
 		if strings.TrimSpace(val) == "" {
-			return nil, usageError("flag --%s must not be empty", name)
+			fail("flag --%s must not be empty", name)
 		}
 		f.values[name] = val
 	}
-	return f, nil
+	return f, firstErr
 }
 
 func (f *flags) integer(name string, def int) (int, error) {

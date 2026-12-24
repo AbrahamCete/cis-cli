@@ -36,6 +36,13 @@ func run(t *testing.T, args ...string) (code int, stdout, stderr string, request
 			_, _ = io.WriteString(w, `{"totalCount":1,"page":1,"series":[`+series+`]}`)
 		case "/surveys/3544":
 			_, _ = io.WriteString(w, survey)
+		case "/surveys/1221":
+			_, _ = io.WriteString(w, `{"code":"1221","title":"x","sampleSize":2500,"sampleMinAge":999,"sampleMaxAge":999}`)
+		case "/surveys/1008":
+			_, _ = io.WriteString(w, `{"code":"1008","title":"x","sampleSize":0,"sampleMinAge":0,"sampleMaxAge":0}`)
+		case "/surveys/moved":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"status":"NOT_FOUND","title":"HTTP 404 Not Found"}`)
 		case "/surveys/429":
 			w.Header().Set("Retry-After", "30")
 			w.WriteHeader(http.StatusTooManyRequests)
@@ -148,6 +155,10 @@ func TestUsageErrorsExitTwoWithoutRequests(t *testing.T) {
 		{"surveys", "--query", "a\u202eb"}, {"surveys", "--query", "a\x07"},
 		{"taxonomies", ""}, {"taxonomies", "nope"}, {"taxonomies", "--contains", "x"},
 		{"mcp", "--human"}, {"mcp", "x"},
+		{"surveys", "--until", "9999-12-31"}, {"questions", "--until=9999-12-31"},
+		{"surveys", "--query", "vivienda AND OR alquiler"}, {"surveys", "--query", "vivienda ()"},
+		{"surveys", "--query", "--page"}, {"surveys", "--query", "--page", "2"}, {"surveys", "--query", "--"},
+		{"taxonomies", "scope", "--contains", "--human=false"},
 	} {
 		code, out, errOut, hits := run(t, args...)
 		if code != ExitValidation || out != "" || hits != 0 {
@@ -166,9 +177,53 @@ func TestFlagValueMayStartWithDash(t *testing.T) {
 	}
 }
 
+func TestForgottenFlagValueDoesNotConsumeTheNextFlag(t *testing.T) {
+	// --human is still a flag here, so the error is text.
+	code, out, errOut, hits := run(t, "surveys", "--query", "--human")
+	if code != ExitValidation || out != "" || hits != 0 || !strings.HasPrefix(errOut, "Error [validation_error]") || !strings.Contains(errOut, "--query=") {
+		t.Errorf("exit %d, %d requests, stdout %q, stderr %q", code, hits, out, errOut)
+	}
+	// With "=", the same text is a literal and does not switch the output mode.
+	code, out, errOut, _ = run(t, "surveys", "--query=--human")
+	if code != ExitOK || !json.Valid([]byte(out)) || !strings.Contains(out, `"query": "--human"`) {
+		t.Errorf("exit %d, stdout %q, stderr %q", code, out, errOut)
+	}
+}
+
+func TestUnrecordedSamplesAreNotPrinted(t *testing.T) {
+	for code, unwanted := range map[string][]string{
+		"1221": {"Ages:", "999"},
+		"1008": {"Ages:", "Sample size:"},
+	} {
+		exit, out, _, _ := run(t, "survey", code, "--human")
+		if exit != ExitOK {
+			t.Fatalf("%s: exit %d", code, exit)
+		}
+		for _, s := range unwanted {
+			if strings.Contains(out, s) {
+				t.Errorf("%s: output contains %q:\n%s", code, s, out)
+			}
+		}
+	}
+}
+
+func TestQuestionHelpDescribesCreationDates(t *testing.T) {
+	_, out, _, _ := run(t, "help", "questions")
+	if !strings.Contains(out, "creation date") || strings.Contains(out, "Published on") || strings.Contains(out, "shown as null") {
+		t.Errorf("questions help:\n%s", out)
+	}
+	_, out, _, _ = run(t, "help", "surveys")
+	if !strings.Contains(out, "Published on or after") || !strings.Contains(out, "shown as null") {
+		t.Errorf("surveys help:\n%s", out)
+	}
+}
+
 func TestUpstreamExitCodes(t *testing.T) {
 	if code, _, errOut, _ := run(t, "survey", "99999"); code != ExitNotFound || !strings.Contains(errOut, `"not_found"`) {
 		t.Errorf("unknown survey: exit %d, %s", code, errOut)
+	}
+	if code, _, errOut, _ := run(t, "survey", "moved"); code != ExitUpstream || !strings.Contains(errOut, `"upstream_error"`) {
+		t.Errorf("moved endpoint: exit %d, %s", code, errOut)
 	}
 	code, _, errOut, hits := run(t, "survey", "429")
 	if code != ExitUpstream || hits != 1 || !strings.Contains(errOut, `"upstream_blocked"`) || !strings.Contains(errOut, `"retry_after": "30"`) {
@@ -211,6 +266,9 @@ func TestEffectiveHumanFlag(t *testing.T) {
 	}{
 		{"surveys", false}, {"surveys --human", true}, {"surveys --human=false", false},
 		{"surveys --human=1", true}, {"survey -- --human", false},
+		{"", false}, {"--human", true}, {"nope --human", true}, {"help nope --human", true},
+		{"surveys --bogus --human", true}, {"surveys --query --human", true}, {"surveys --query=--human", false},
+		{"surveys --human --human=false", false}, {"mcp --human", true}, {"--version --human", true},
 	} {
 		if got := EffectiveHumanFlag(strings.Fields(tt.args)); got != tt.want {
 			t.Errorf("%q = %v", tt.args, got)

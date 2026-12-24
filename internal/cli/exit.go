@@ -7,8 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strconv"
-	"strings"
 
 	"github.com/AbrahamCete/cis-cli/internal/cis"
 	"github.com/AbrahamCete/cis-cli/internal/safe"
@@ -52,25 +50,6 @@ func classify(err error) (int, errorBody) {
 	}
 	body.Message = safe.Redact(body.Message)
 	return exit, body
-}
-
-// EffectiveHumanFlag inspects the arguments before full parsing to decide whether early errors
-// (such as CIS_BASE_URL validation) are printed as text.
-func EffectiveHumanFlag(args []string) bool {
-	human := false
-	for _, a := range args {
-		if a == "--" {
-			break
-		}
-		if a == "--human" {
-			human = true
-		} else if v, ok := strings.CutPrefix(a, "--human="); ok {
-			if b, err := strconv.ParseBool(v); err == nil {
-				human = b
-			}
-		}
-	}
-	return human
 }
 
 // WriteError writes err to w as JSON, or as text when human is set, and returns the exit code.

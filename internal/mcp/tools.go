@@ -56,7 +56,7 @@ func searchProps(sortFields []string, extra map[string]any) map[string]any {
 		"query": stringProp(`Search text, 1..256 characters. Separate words are joined with OR: use +word for required words, -word to exclude, "..." for an exact phrase.`),
 		"category": map[string]any{"type": "string", "pattern": "^[0-9]{1,16}$",
 			"description": "Category code from cis_list_taxonomies (for example 8000001)"},
-		"sort": stringProp("Sort field, optionally followed by :asc (default) or :desc. One of: " + strings.Join(sortFields, ", ") + ". Default: relevance when query is given."),
+		"sort": sortProp(sortFields, "."),
 		"page": map[string]any{"type": "integer", "minimum": 1, "maximum": cis.MaxReachable, "default": 1,
 			"description": "Page number. Only the first 10000 matches can be reached."},
 		"page_size": map[string]any{"type": "integer", "minimum": 1, "maximum": cis.MaxPageSize, "default": cis.DefaultPageSize,
@@ -75,11 +75,24 @@ func dateProps() map[string]any {
 	}
 }
 
+func sortProp(fields []string, rest string) map[string]any {
+	return stringProp("Sort field, optionally followed by :asc (default) or :desc. One of: " + strings.Join(fields, ", ") + ". Default: relevance when query is given" + rest)
+}
+
+// questionProps describes the question filters. On questions, CIS exposes the creation date of
+// the study's record as datePublished.
+func questionProps() map[string]any {
+	return map[string]any{
+		"survey": stringProp("Only questions of this study code (for example 3544)"),
+		"since":  stringProp("Earliest creation date of the study's record at CIS, YYYY-MM-DD (UTC, inclusive). This is not the study's publication date."),
+		"until":  stringProp("Latest creation date of the study's record at CIS, YYYY-MM-DD (UTC, inclusive). This is not the study's publication date."),
+		"sort":   sortProp(cis.QuestionSortFields(), ", code when survey is given, otherwise datePublished:desc. For questions, datePublished is the creation date of the study's record, not its publication date."),
+	}
+}
+
 const metadataOnly = " Returns catalogue metadata only, never percentages or microdata. Read-only."
 
 func tools() []tool {
-	questionProps := dateProps()
-	questionProps["survey"] = stringProp("Only questions of this study code (for example 3544)")
 	return []tool{
 		{
 			name:        "cis_search_surveys",
@@ -111,8 +124,8 @@ func tools() []tool {
 		},
 		{
 			name:        "cis_search_questions",
-			description: "Search the wording of questions asked in CIS studies, with their answer options when published. Use survey to list the questions of one study." + metadataOnly,
-			properties:  searchProps(cis.QuestionSortFields(), questionProps),
+			description: "Search the wording of questions asked in CIS studies, with their answer options when published. Use survey to list the questions of one study. Dates filter by when CIS created the study's record, not by its publication date: to use that date, search studies first." + metadataOnly,
+			properties:  searchProps(cis.QuestionSortFields(), questionProps()),
 			call: func(ctx context.Context, c *cis.Client, a arguments) (any, error) {
 				o, err := a.search()
 				if err != nil {

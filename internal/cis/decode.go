@@ -11,12 +11,21 @@ import (
 )
 
 const (
-	noMaxAge = 999 // documented upstream value for "no upper age limit"
+	// ageSentinel is the documented upstream value for "no upper age limit". As a minimum age it
+	// cannot be real, so it marks unknown ages.
+	ageSentinel = 999
+
+	// maxCategories bounds one taxonomy. The largest real one has about 5,500 categories.
+	maxCategories = 50_000
 
 	noteUndated  = "date_published is null where CIS stores a 1900 placeholder instead of a real publication date."
 	noteBadDate  = "Some dates could not be read and were omitted."
 	noteRawPubl  = "Some publications are not in the usual format and are reported as raw text."
-	noteUnparsed = `CIS also returns zero results for queries it cannot interpret, including field:value searches; try plain words or an exact "phrase".`
+	noteUnparsed = `CIS also returns zero results for queries it cannot interpret, including most field:value searches (code:3544 does work); try plain words or an exact "phrase".`
+
+	noteUndatedExcluded = "Date filters exclude the many older studies whose publication date CIS does not publish."
+	noteQuestionDates   = "For questions, date filters and datePublished sorting use the date CIS created the study's record, not the study's publication date."
+	noteNoSample        = "Sample size and ages are omitted where CIS stores 0/0/0, which appears to mean that they were not recorded."
 )
 
 type rawPage struct {
@@ -97,6 +106,18 @@ type rawVocabularies struct {
 // decodeStrict validates the whole document before decoding it.
 func decodeStrict(raw []byte, dst any) error {
 	if err := jsonstrict.Validate(raw, jsonstrict.UpstreamLimits()); err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, dst)
+}
+
+// decodeTaxonomy decodes a taxonomy response. Its limits are sized for maxCategories entries of
+// four members each, so that a dense hostile body is rejected before it is expanded in memory.
+func decodeTaxonomy(raw []byte, dst any) error {
+	lim := jsonstrict.UpstreamLimits()
+	lim.MaxTotalMembers = 4*maxCategories + 16
+	lim.MaxTotalTokens = 9*maxCategories + 32
+	if err := jsonstrict.Validate(raw, lim); err != nil {
 		return err
 	}
 	return json.Unmarshal(raw, dst)
@@ -222,7 +243,14 @@ func (r *rawSurvey) normalize(notes *noteSet) (Survey, error) {
 			s.DatePublished = d
 		}
 	}
-	if r.SampleMaxAge != nil && *r.SampleMaxAge == noMaxAge {
+	is := func(v *int64, want int64) bool { return v != nil && *v == want }
+	switch {
+	case is(r.SampleMinAge, ageSentinel):
+		s.SampleMinAge, s.SampleMaxAge = nil, nil
+	case is(r.SampleSize, 0) && is(r.SampleMinAge, 0) && is(r.SampleMaxAge, 0):
+		s.SampleSize, s.SampleMinAge, s.SampleMaxAge = nil, nil, nil
+		notes.add(noteNoSample)
+	case is(r.SampleMaxAge, ageSentinel):
 		s.SampleMaxAge, s.NoMaxAge = nil, true
 	}
 	for _, p := range r.Publications {
@@ -296,6 +324,9 @@ func flatten(out []Category, in []rawCategory, parent string, level int) ([]Cate
 		if code == "" {
 			return nil, errors.New("category without a code")
 		}
+		if len(out) == maxCategories {
+			return nil, fmt.Errorf("more than %d categories", maxCategories)
+		}
 		out = append(out, Category{Code: code, Name: line(c.Name), ParentCode: parent, Level: level})
 		if out, err = flatten(out, c.Categories, code, level+1); err != nil {
 			return nil, err
@@ -336,7 +367,7 @@ func paging(p *searchPlan, raw *rawPage, rows int, notes *noteSet) (Paging, int,
 	if total > MaxReachable {
 		notes.add(fmt.Sprintf("Only the first %d of %d matches can be paged through; narrow the search to reach the rest.", MaxReachable, total))
 	}
-	if total == 0 && strings.ContainsAny(p.criteria.Query, `:[]{}^~*?\/!&|`) {
+	if total == 0 && hasSpecialSyntax(p.criteria.Query) {
 		notes.add(noteUnparsed)
 	}
 	return Paging{

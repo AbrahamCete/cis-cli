@@ -129,6 +129,28 @@ func TestToolDefinitions(t *testing.T) {
 	}
 }
 
+func TestDateArgumentsAreDescribedPerResource(t *testing.T) {
+	for _, d := range listTools() {
+		props := d.InputSchema["properties"].(map[string]any)
+		for _, name := range []string{"since", "until"} {
+			prop, ok := props[name].(map[string]any)
+			if !ok {
+				continue
+			}
+			text := prop["description"].(string)
+			questions := d.Name == "cis_search_questions"
+			if strings.Contains(text, "creation date") != questions || strings.Contains(text, "without a known date") == questions {
+				t.Errorf("%s %s = %q", d.Name, name, text)
+			}
+		}
+		if d.Name == "cis_search_questions" {
+			if text := props["sort"].(map[string]any)["description"].(string); !strings.Contains(text, "creation date") {
+				t.Errorf("sort = %q", text)
+			}
+		}
+	}
+}
+
 func TestEveryToolSucceeds(t *testing.T) {
 	srv := startMockMCPServer(t, 0, nil)
 	defer srv.Close()
@@ -180,6 +202,10 @@ func TestInvalidArgumentsNeverReachUpstream(t *testing.T) {
 		{"cis_search_surveys", `{"query":null}`},
 		{"cis_search_surveys", `{"query":"\"abierta"}`},
 		{"cis_search_surveys", `{"since":"01/02/2024"}`},
+		{"cis_search_surveys", `{"until":"9999-12-31"}`},
+		{"cis_search_questions", `{"until":"9999-12-31"}`},
+		{"cis_search_surveys", `{"query":"vivienda AND OR alquiler"}`},
+		{"cis_search_surveys", `{"query":"vivienda ()"}`},
 		{"cis_search_surveys", `{"sort":"publishDate"}`},
 		{"cis_search_surveys", `{"survey":"3544"}`},
 		{"cis_search_series", `{"since":"2024-01-01"}`},

@@ -35,7 +35,8 @@ cis taxonomies scope --contains málaga             # find a category code...
 cis surveys --category 8000049                     # ...and filter by it
 ```
 
-Output is JSON; `--human` prints sanitized text. `cis help <command>` lists every flag.
+Output is JSON; `--human` prints sanitized text. `cis help <command>` lists every flag. A flag
+value that starts with `--` needs an equals sign: `--query=--text`.
 
 | Exit code | Meaning |
 |---:|---|
@@ -55,8 +56,15 @@ Output is JSON; `--human` prints sanitized text. `cis help <command>` lists ever
 | `barom*` | A prefix |
 
 A sort without a direction is ascending. Without `--sort`, results come by relevance when there
-is a query. Otherwise studies and questions come newest first, and series, or the questions of
-one study, by code.
+is a query. Otherwise studies come by publication date, newest first; questions by the creation
+date of their study, newest first; and series, or the questions of one study, by code.
+
+`--since` and `--until` mean different things in each search:
+
+- `cis surveys` uses the **publication date** of the study.
+- `cis questions` uses the **creation date** of the study's record at CIS (`date_created`), which
+  can be months earlier. The question search offers no other date. To find questions by publication
+  date, search the studies first and then use `--survey`.
 
 ## How CIS data is corrected
 
@@ -65,18 +73,22 @@ the ones that change how it should be read.
 
 | CIS behavior | What the tool does |
 |---|---|
-| About 1,200 studies have a publication date in January 1900 | Reports `date_published: null`; date filters exclude those studies |
+| About 1,200 studies have a publication date in January 1900 | Reports `date_published: null`; the date filters of `surveys` exclude those studies |
+| In the question search, `datePublished` holds the study's creation date | Says so in the help and in `notes` |
 | A bare end date means midnight, which drops that day | `--until` includes the whole day (UTC) |
 | Only the first 10,000 matches can be paged; beyond that CIS reports zero matches | Rejects such pages and notes how many matches are unreachable |
 | A page past the end repeats the last rows | Returns no rows |
-| Queries it cannot parse return zero results | Rejects unbalanced quotes or parentheses and dangling operators |
-| The documented `field:value` searches return nothing | Explains an empty result when the query has special syntax |
+| Queries it cannot parse return zero results | Rejects unbalanced quotes or parentheses, empty groups, and dangling or adjacent operators |
+| Most `field:value` searches, such as `title:vivienda`, return zero results; `code:3544` works | Explains an empty result when the query has operators or special syntax |
+| The CIS firewall answers 403 to some groups, such as `(a OR b) AND c` | Suggests the equivalent `+(a b) +c` |
 | `sampleMaxAge: 999` means no upper limit | Reports `no_max_age: true` |
+| `sampleMinAge: 999` cannot be a real age | Omits both ages |
+| Sample size and ages are all `0`, apparently because they were not recorded | Omits all three and adds a note |
 | `publications` holds JSON encoded as text; `externalURL` holds `"[]"` | Decodes both |
 | `score` is constant without a query | Omits it |
 
 A 404 counts as "not found" (exit `3`) only when CIS itself answers that the record is unknown.
-Any other 404 is an upstream error.
+Any other 404, including the one CIS sends for an endpoint that does not exist, is an upstream error.
 
 ## MCP server
 
@@ -105,7 +117,7 @@ Limits: 2 MiB per frame in each direction, 8 MiB of queued output, 1 MiB of queu
 - CIS allows **60 requests per minute**. A 429 is never retried; its `Retry-After` is reported.
 - Only a 503 is retried: once, and only if `Retry-After` is absent or at most 5 seconds.
 - Follows a redirect only if it repeats the same origin, method, path, and query.
-- Reads at most 16 MiB per response, and rejects duplicate JSON keys and invalid text.
+- Reads at most 16 MiB per response (4 MiB and 50,000 categories for taxonomies), and rejects duplicate JSON keys and invalid text.
 - Removes URLs, cookies, and credentials from error messages.
 - `CIS_BASE_URL` redirects requests to a local test server. Only `localhost`, `127.0.0.1`, and
   `[::1]` are accepted; any other value, including a blank one, stops with exit code `2`.

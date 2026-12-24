@@ -30,8 +30,10 @@ servicio o de red, `2` argumentos no válidos y `3` código inexistente.
 
 - **Búsqueda**: el CIS une las palabras con «o». Para exigirlas todas, `+vivienda +alquiler`; para
   una frase exacta, `"intención de voto"`.
-- **Fechas**: unos 1.200 estudios figuran con fecha de 1900. Se devuelven con fecha nula y los
-  filtros de fecha los excluyen.
+- **Fechas de los estudios**: `cis surveys` filtra por fecha de publicación. Unos 1.200 estudios
+  figuran con fecha de 1900: se devuelven con fecha nula y esos filtros los excluyen.
+- **Fechas de las preguntas**: `cis questions` filtra y ordena por la fecha de creación del estudio
+  en el CIS, no por la de publicación, que puede ser meses posterior.
 - **Alcance**: solo se puede paginar hasta la coincidencia 10.000; si hay más, el resultado lo avisa.
 - **Límite de uso**: el CIS admite 60 peticiones por minuto. Si se supera, la herramienta informa
   del error 429 y no reintenta.

@@ -28,6 +28,7 @@ const (
 	responseHeaderTimeout = 20 * time.Second
 	defaultRetryDelay     = 500 * time.Millisecond
 	maxBodyBytes          = 16 << 20 // 16 MiB HTTP response body cap
+	maxTaxonomyBytes      = 4 << 20  // the largest real vocabulary takes under 1 MiB
 	maxRedirects          = 3
 	maxRetryAfterSecs     = 5
 	maxRetryAfterDelay    = maxRetryAfterSecs * time.Second
@@ -458,13 +459,14 @@ func readBoundedBody(r io.Reader, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-// isNotFoundBody recognizes the body CIS sends for an unknown code. Any other 404 means the
-// endpoint moved or an intermediary answered.
+// isNotFoundBody recognizes the body CIS sends for an unknown code. For an unknown endpoint it
+// sends the same status plus a title. Any other 404 comes from an intermediary.
 func isNotFoundBody(body []byte) bool {
 	var v struct {
 		Status string `json:"status"`
+		Title  string `json:"title"`
 	}
-	return decodeStrict(body, &v) == nil && v.Status == "NOT_FOUND"
+	return decodeStrict(body, &v) == nil && v.Status == "NOT_FOUND" && v.Title == ""
 }
 
 // badRequestReason extracts the explanation CIS gives with HTTP 400.
@@ -480,10 +482,10 @@ func badRequestReason(body []byte) string {
 }
 
 // request performs one read-only call. Only HTTP 503 is retried, once, and only when
-// Retry-After is absent or at most 5 seconds.
-func (c *Client) request(ctx context.Context, method, path string, body []byte, label string) ([]byte, error) {
+// Retry-After is absent or at most 5 seconds. A response over limit bytes is an error.
+func (c *Client) request(ctx context.Context, method, path string, body []byte, label string, limit int64) ([]byte, error) {
 	for attempt := 0; ; attempt++ {
-		status, header, data, err := c.send(ctx, method, path, body, label)
+		status, header, data, err := c.send(ctx, method, path, body, label, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -517,7 +519,7 @@ func (c *Client) request(ctx context.Context, method, path string, body []byte, 
 }
 
 // send issues one HTTP request and reads the bounded body.
-func (c *Client) send(ctx context.Context, method, path string, body []byte, label string) (int, http.Header, []byte, error) {
+func (c *Client) send(ctx context.Context, method, path string, body []byte, label string, limit int64) (int, http.Header, []byte, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, nil, nil, err
 	}
@@ -536,7 +538,10 @@ func (c *Client) send(ctx context.Context, method, path string, body []byte, lab
 		return 0, nil, nil, describeFailure(ctx, err, label)
 	}
 	defer resp.Body.Close()
-	data, err := readBoundedBody(resp.Body, maxBodyBytes)
+	data, err := readBoundedBody(resp.Body, limit)
+	if errors.Is(err, errBodyTooLarge) && resp.StatusCode == http.StatusOK {
+		return 0, nil, nil, &UpstreamError{Message: fmt.Sprintf("the response for %s exceeded the %d-byte cap", label, limit)}
+	}
 	if err != nil && resp.StatusCode == http.StatusOK {
 		return 0, nil, nil, describeFailure(ctx, err, label)
 	}
@@ -553,8 +558,6 @@ func describeFailure(ctx context.Context, err error, label string) error {
 	}
 	kind := "network error"
 	switch {
-	case errors.Is(err, errBodyTooLarge):
-		return &UpstreamError{Message: fmt.Sprintf("the response for %s exceeded the %d-byte cap", label, maxBodyBytes)}
 	case isTLSError(err):
 		kind = "TLS connection failed"
 	case isDecompressionError(err):
@@ -585,8 +588,12 @@ func (c *Client) search(ctx context.Context, resource string, p *searchPlan, row
 	if err != nil {
 		return nil, Paging{}, nil, badShape(label, err)
 	}
-	data, err := c.request(ctx, http.MethodPost, "/"+resource+"/search", body, label)
+	data, err := c.request(ctx, http.MethodPost, "/"+resource+"/search", body, label, maxBodyBytes)
 	if err != nil {
+		var ue *UpstreamError
+		if errors.As(err, &ue) && ue.StatusCode == http.StatusForbidden && strings.ContainsAny(p.criteria.Query, "()") {
+			ue.Message += "; the CIS firewall may have rejected the parentheses in the query: write (a OR b) AND c as +(a b) +c"
+		}
 		return nil, Paging{}, nil, err
 	}
 	var raw rawPage
@@ -640,6 +647,9 @@ func (c *Client) SearchSurveys(ctx context.Context, o SearchOptions) (*SurveysRe
 	if err != nil {
 		return nil, err
 	}
+	if p.filtersByDate() {
+		p.notes = append(p.notes, noteUndatedExcluded)
+	}
 	rows, pg, notes, err := c.search(ctx, "surveys", p, func(r *rawPage) []json.RawMessage { return r.Surveys })
 	if err != nil {
 		return nil, err
@@ -656,7 +666,8 @@ func (c *Client) SearchSurveys(ctx context.Context, o SearchOptions) (*SurveysRe
 	return &SurveysResult{Criteria: p.criteria, Paging: pg, Surveys: list, Meta: c.meta(notes)}, nil
 }
 
-// SearchQuestions searches survey questions.
+// SearchQuestions searches survey questions. On this endpoint the upstream field datePublished
+// holds the date the study's record was created (dateBdeCreated), not its publication date.
 func (c *Client) SearchQuestions(ctx context.Context, o SearchOptions) (*QuestionsResult, error) {
 	order := "datePublished:desc"
 	if o.Survey != "" {
@@ -665,6 +676,9 @@ func (c *Client) SearchQuestions(ctx context.Context, o SearchOptions) (*Questio
 	p, err := planSearch(o, questionSortFields, order)
 	if err != nil {
 		return nil, err
+	}
+	if p.filtersByDate() || strings.HasPrefix(p.body.Sort, "datePublished:") {
+		p.notes = append(p.notes, noteQuestionDates)
 	}
 	rows, pg, notes, err := c.search(ctx, "questions", p, func(r *rawPage) []json.RawMessage { return r.Questions })
 	if err != nil {
@@ -713,7 +727,7 @@ func (c *Client) getRecord(ctx context.Context, kind, path string, code string, 
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	label := kind + " " + code
-	data, err := c.request(ctx, http.MethodGet, path, nil, label)
+	data, err := c.request(ctx, http.MethodGet, path, nil, label, maxBodyBytes)
 	if err != nil {
 		var ue *UpstreamError
 		if errors.As(err, &ue) && ue.recordMissing {
@@ -820,7 +834,7 @@ func (c *Client) Taxonomies(ctx context.Context, vocabulary, contains string) (*
 	}
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
-	data, err := c.request(ctx, http.MethodGet, path, nil, label)
+	data, err := c.request(ctx, http.MethodGet, path, nil, label, maxTaxonomyBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -828,11 +842,14 @@ func (c *Client) Taxonomies(ctx context.Context, vocabulary, contains string) (*
 
 	if vocabulary == "" {
 		var raw rawVocabularies
-		if err := decodeStrict(data, &raw); err != nil {
+		if err := decodeTaxonomy(data, &raw); err != nil {
 			return nil, badShape(label, err)
 		}
 		if len(raw.Vocabularies) == 0 {
 			return nil, badShape(label, errors.New("missing vocabularies"))
+		}
+		if len(raw.Vocabularies) > maxCategories {
+			return nil, badShape(label, fmt.Errorf("more than %d vocabularies", maxCategories))
 		}
 		for _, v := range raw.Vocabularies {
 			res.Vocabularies = append(res.Vocabularies, Vocabulary{Code: strings.TrimSpace(v.Code), Name: line(v.Name)})
@@ -842,7 +859,7 @@ func (c *Client) Taxonomies(ctx context.Context, vocabulary, contains string) (*
 	}
 
 	var raw rawCategory
-	if err := decodeStrict(data, &raw); err != nil {
+	if err := decodeTaxonomy(data, &raw); err != nil {
 		return nil, badShape(label, err)
 	}
 	if raw.Code != vocabulary {

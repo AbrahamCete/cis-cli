@@ -3,6 +3,7 @@ package cis
 import (
 	"context"
 	"errors"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -38,6 +39,31 @@ func TestLive(t *testing.T) {
 	run("until includes its whole day", func(t *testing.T, ctx context.Context) {
 		r, err := c.SearchSurveys(ctx, SearchOptions{Since: "2026-12-21", Until: "2026-12-21", Page: 1, PageSize: 5})
 		if err != nil || r.TotalCount != 1 || r.Surveys[0].Code != "3532" {
+			t.Fatalf("result = %+v, err = %v", r, err)
+		}
+	})
+	run("question dates are study creation dates", func(t *testing.T, ctx context.Context) {
+		// Study 3532 was created on 2026-06-22 and published on 2026-12-21.
+		for day, want := range map[string]bool{"2026-06-22": true, "2026-12-21": false} {
+			r, err := c.SearchQuestions(ctx, SearchOptions{Survey: "3532", Since: day, Until: day, Page: 1, PageSize: 5})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (r.TotalCount > 0) != want {
+				t.Errorf("%s: %d questions, want a match = %v", day, r.TotalCount, want)
+			}
+		}
+	})
+	run("moved endpoint is not an unknown record", func(t *testing.T, ctx context.Context) {
+		_, err := c.request(ctx, http.MethodGet, "/surveyz/1", nil, "a moved endpoint", maxBodyBytes)
+		var ue *UpstreamError
+		if !errors.As(err, &ue) || ue.StatusCode != http.StatusNotFound || ue.recordMissing {
+			t.Fatalf("err = %#v", err)
+		}
+	})
+	run("field search by code", func(t *testing.T, ctx context.Context) {
+		r, err := c.SearchSurveys(ctx, SearchOptions{Query: "code:3544", Page: 1, PageSize: 5})
+		if err != nil || r.TotalCount != 1 || r.Surveys[0].Code != "3544" {
 			t.Fatalf("result = %+v, err = %v", r, err)
 		}
 	})

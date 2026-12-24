@@ -21,7 +21,8 @@ Commands:
   version             Print version information
   help [command]      Show help for a command
 
-Output is JSON; add --human for text.
+Output is JSON; add --human for text. A flag value that starts with -- needs an equals
+sign, as in --query=--text.
 
 Environment:
   CIS_BASE_URL        Loopback-only origin override for local testing
@@ -54,8 +55,18 @@ const dateFlags = `  --since <date>       Published on or after YYYY-MM-DD (UTC)
 `
 
 const datesHelp = `
-Date filters exclude the many older records whose publication date CIS does not
+Date filters exclude the many older studies whose publication date CIS does not
 publish (shown as null).
+`
+
+const questionDateFlags = `  --since <date>       Study created on or after YYYY-MM-DD (UTC)
+  --until <date>       Study created on or before YYYY-MM-DD (UTC)
+`
+
+const questionDatesHelp = `
+For questions, --since, --until, and datePublished use the creation date of the study's
+record at CIS, not its publication date, which can be months later. To search by
+publication date, use cis surveys and then --survey.
 `
 
 const surveysUsage = `Usage: cis surveys [flags]
@@ -82,10 +93,10 @@ Search survey questions, or list the questions of one study with --survey.
 Flags:
   --query <text>       Search text
   --survey <code>      Only questions of this study
-` + dateFlags + `  --sort <field[:dir]> datePublished, code, or title, with :asc (default) or :desc.
+` + questionDateFlags + `  --sort <field[:dir]> datePublished, code, or title, with :asc (default) or :desc.
                        Without --sort: relevance when --query is given, code with
-                       --survey, otherwise newest first
-` + pagingFlags + queryHelp + datesHelp
+                       --survey, otherwise most recently created study first
+` + pagingFlags + queryHelp + questionDatesHelp
 
 const questionUsage = `Usage: cis question [--human] <code>
 

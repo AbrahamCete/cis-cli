@@ -136,6 +136,10 @@ func parseDate(name, raw string) (time.Time, error) {
 	if d.Before(catalogueStart) {
 		return d, invalid("%s must be 1963-01-01 or later; CIS has no earlier studies", name)
 	}
+	// An upper bound is sent as the next day, which must still have a four-digit year.
+	if d.AddDate(0, 0, 1).Year() > 9999 {
+		return d, invalid("%s must be 9999-12-30 or earlier", name)
+	}
 	return d, nil
 }
 
@@ -151,27 +155,68 @@ func validateSort(raw string, fields []string) (string, error) {
 	return field + ":" + dir, nil
 }
 
+func isOperator(word string) bool { return word == "AND" || word == "OR" || word == "NOT" }
+
 // checkQuerySyntax rejects expressions the API cannot parse. CIS answers those with HTTP 200
 // and zero results, which would look like a genuine empty search.
 func checkQuerySyntax(q string) error {
 	depth, quoted, escaped := 0, false, false
+	// prev is the previous token: an operator, "(", or "" for anything else.
+	prev, word := "", ""
+	endWord := func() error {
+		w := word
+		word = ""
+		switch {
+		case w == "":
+			return nil
+		case !isOperator(w):
+			prev = ""
+			return nil
+		case isOperator(prev) && (w != "NOT" || prev == "NOT"):
+			return invalid("query has two boolean operators in a row: %s %s", prev, w)
+		case prev == "(" && w != "NOT":
+			return invalid("a group in the query must not start with a boolean operator")
+		}
+		prev = w
+		return nil
+	}
 	for _, r := range q {
+		if !quoted && !escaped && (unicode.IsSpace(r) || r == '(' || r == ')' || r == '"') {
+			if err := endWord(); err != nil {
+				return err
+			}
+		}
 		switch {
 		case escaped:
 			escaped = false
+			word += string(r)
 		case r == '\\':
 			escaped = true
+			word += string(r)
 		case r == '"':
 			quoted = !quoted
+			prev = ""
 		case quoted:
 		case r == '(':
 			depth++
+			prev = "("
 		case r == ')':
 			depth--
-			if depth < 0 {
+			switch {
+			case depth < 0:
 				return invalid("query has an unmatched closing parenthesis")
+			case prev == "(":
+				return invalid("query has an empty group: ()")
+			case isOperator(prev):
+				return invalid("a group in the query must not end with a boolean operator")
 			}
+			prev = ""
+		case !unicode.IsSpace(r):
+			word += string(r)
 		}
+	}
+	if err := endWord(); err != nil {
+		return err
 	}
 	switch {
 	case quoted:
@@ -187,6 +232,12 @@ func checkQuerySyntax(q string) error {
 		return invalid("query must not start or end with a boolean operator")
 	}
 	return nil
+}
+
+// hasSpecialSyntax reports whether a query uses syntax that CIS may fail to interpret, in which
+// case it returns zero results instead of an error.
+func hasSpecialSyntax(q string) bool {
+	return strings.ContainsAny(q, `():[]{}^~*?\/!&|`) || slices.ContainsFunc(strings.Fields(q), isOperator)
 }
 
 // usesImplicitOR reports whether two or more optional terms are joined only by spaces.
@@ -243,6 +294,8 @@ type searchPlan struct {
 	notes    []string
 }
 
+func (p *searchPlan) filtersByDate() bool { return p.criteria.Since != "" || p.criteria.Until != "" }
+
 // planSearch validates every criterion before any network I/O and builds the request.
 func planSearch(o SearchOptions, sortFields []string, defaultSort string) (*searchPlan, error) {
 	p := &searchPlan{}
@@ -293,7 +346,6 @@ func planSearch(o SearchOptions, sortFields []string, defaultSort string) (*sear
 			filters = append(filters, "datePublished lt "+until.AddDate(0, 0, 1).Format(time.RFC3339))
 		}
 		p.criteria.Since, p.criteria.Until = o.Since, o.Until
-		p.notes = append(p.notes, "Date filters exclude the many older records whose publication date CIS does not publish.")
 	}
 	if o.Category != "" {
 		code, err := validateCode(reCategoryCode, "category", "8000001 (see the taxonomies command)", o.Category)
